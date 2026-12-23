@@ -1,0 +1,342 @@
+{% assign qc_settings = shop.metafields.quick_currency.settings.value %}
+{% assign qc_enabled = true %}
+{% if qc_settings != blank and qc_settings.enabled == false %}
+  {% assign qc_enabled = false %}
+{% endif %}
+
+{% if qc_enabled %}
+<style>
+  #qc-switcher-wrap {
+    position: fixed;
+    bottom: 20px;
+    z-index: 45; /* 低于购物车抽屉(1000)，绝不遮挡 */
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #qc-switcher-wrap.qc-pos-right { right: 20px; }
+  #qc-switcher-wrap.qc-pos-left { left: 20px; }
+
+  #qc-switcher-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 0, 0, 0.12);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+    transition: transform 0.15s ease;
+  }
+  #qc-switcher-btn:hover { transform: translateY(-1px); }
+
+  #qc-switcher-menu {
+    display: none;
+    position: absolute;
+    bottom: 44px;
+    min-width: 130px;
+    max-height: 240px;
+    overflow-y: auto;
+    background: #ffffff;
+    color: #111111;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    padding: 4px;
+  }
+  #qc-switcher-wrap.qc-pos-right #qc-switcher-menu { right: 0; }
+  #qc-switcher-wrap.qc-pos-left #qc-switcher-menu { left: 0; }
+  #qc-switcher-menu.qc-open { display: block; }
+
+  .qc-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    border: none;
+    background: transparent;
+    color: #111111;
+    font-size: 13px;
+    text-align: left;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .qc-option:hover, .qc-option.qc-active {
+    background: #f3f4f6;
+    font-weight: 600;
+  }
+
+  .qc-cart-notice {
+    margin: 8px 0;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #4b5563;
+    background: #f3f4f6;
+    border-radius: 6px;
+    text-align: center;
+  }
+</style>
+
+<div id="qc-switcher-wrap" class="qc-pos-right" style="display:none;">
+  <div id="qc-switcher-menu" role="listbox"></div>
+  <button id="qc-switcher-btn" type="button" aria-label="Select currency"></button>
+</div>
+
+<script>
+(function () {
+  const BASE_CURRENCY = {{ shop.currency | json }};
+  const RAW_CONFIG = {{ qc_settings | json }};
+  const CONFIG = Object.assign({
+    enabled: true,
+    currencies: ["USD", "EUR", "GBP", "CAD", "AUD"],
+    autoDetect: true,
+    rounding: "none",
+    position: "bottom-right",
+    showFlags: true,
+    bgColor: "#111111",
+    textColor: "#ffffff",
+    showCartNotice: true,
+    cartNoticeText: "Checkout will be processed in {currency}."
+  }, RAW_CONFIG || {});
+
+  if (!CONFIG.enabled) return;
+  if (!CONFIG.currencies.includes(BASE_CURRENCY)) {
+    CONFIG.currencies.unshift(BASE_CURRENCY);
+  }
+
+  const META = {
+    USD: { symbol: "$", flag: "🇺🇸", decimals: 2 },
+    EUR: { symbol: "€", flag: "🇪🇺", decimals: 2 },
+    GBP: { symbol: "£", flag: "🇬🇧", decimals: 2 },
+    CAD: { symbol: "CA$", flag: "🇨🇦", decimals: 2 },
+    AUD: { symbol: "A$", flag: "🇦🇺", decimals: 2 },
+    JPY: { symbol: "¥", flag: "🇯🇵", decimals: 0 },
+    CNY: { symbol: "¥", flag: "🇨🇳", decimals: 2 },
+    NZD: { symbol: "NZ$", flag: "🇳🇿", decimals: 2 },
+    SGD: { symbol: "S$", flag: "🇸🇬", decimals: 2 },
+    HKD: { symbol: "HK$", flag: "🇭🇰", decimals: 2 }
+  };
+
+  const COUNTRY_TO_CURRENCY = {
+    US: "USD", GB: "GBP", CA: "CAD", AU: "AUD", JP: "JPY",
+    CN: "CNY", NZ: "NZD", SG: "SGD", HK: "HKD",
+    DE: "EUR", FR: "EUR", IT: "EUR", ES: "EUR", NL: "EUR", BE: "EUR", AT: "EUR", IE: "EUR"
+  };
+
+  const PRICE_SELECTORS = [
+    ".price-item",
+    ".money",
+    ".totals__total-value",
+    ".cart-item__final-price",
+    ".cart-item__old-price",
+    "[data-product-price]",
+    "[data-compare-price]"
+  ].join(",");
+
+  let rates = null;
+  let activeCurrency = localStorage.getItem("qc_selected_currency") || BASE_CURRENCY;
+  if (!CONFIG.currencies.includes(activeCurrency)) activeCurrency = BASE_CURRENCY;
+
+  let isConverting = false;
+
+  // 1. 获取并缓存实时汇率（12小时有效）
+  async function loadRates() {
+    const cacheKey = "qc_rates_" + BASE_CURRENCY;
+    const cached = localStorage.getItem(cacheKey);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        if (Date.now() - parsed.ts < 12 * 3600 * 1000 && parsed.rates) {
+          return parsed.rates;
+        }
+      } catch (e) {}
+    }
+
+    try {
+      const res = await fetch("https://open.er-api.com/v6/latest/" + BASE_CURRENCY);
+      const data = await res.json();
+      if (data && data.rates) {
+        localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), rates: data.rates }));
+        return data.rates;
+      }
+    } catch (e) {
+      console.warn("[QuickCurrency] Failed to fetch rates:", e);
+    }
+    return null;
+  }
+
+  // 2. IP 自动定位（仅在用户未手动选过货币时执行）
+  async function autoDetectCurrency() {
+    if (!CONFIG.autoDetect || localStorage.getItem("qc_selected_currency")) return;
+    const cachedCountry = sessionStorage.getItem("qc_geo_country");
+    let country = cachedCountry;
+
+    if (!country) {
+      try {
+        const res = await fetch("https://get.geojs.io/v1/ip/country.json");
+        const data = await res.json();
+        country = data && data.country;
+        if (country) sessionStorage.setItem("qc_geo_country", country);
+      } catch (e) {}
+    }
+
+    const mapped = country && COUNTRY_TO_CURRENCY[country];
+    if (mapped && CONFIG.currencies.includes(mapped)) {
+      activeCurrency = mapped;
+    }
+  }
+
+  // 3. 格式化与取整
+  function formatMoney(amount, code) {
+    const info = META[code] || { symbol: code + " ", decimals: 2 };
+    let val = amount;
+
+    if (code !== BASE_CURRENCY && info.decimals > 0) {
+      if (CONFIG.rounding === "99") {
+        val = Math.floor(val) + 0.99;
+      } else if (CONFIG.rounding === "95") {
+        val = Math.floor(val) + 0.95;
+      } else if (CONFIG.rounding === "ceil") {
+        val = Math.ceil(val);
+      }
+    } else if (info.decimals === 0) {
+      val = Math.round(val);
+    }
+
+    return info.symbol + val.toLocaleString(undefined, {
+      minimumFractionDigits: info.decimals,
+      maximumFractionDigits: info.decimals
+    });
+  }
+
+  // 4. 扫描并转换页面价格
+  function convertAllPrices() {
+    if (!rates || isConverting) return;
+    isConverting = true;
+
+    const rate = activeCurrency === BASE_CURRENCY ? 1 : (rates[activeCurrency] || 1);
+    const nodes = document.querySelectorAll(PRICE_SELECTORS);
+
+    nodes.forEach((el) => {
+      if (el.children.length > 0 && el.querySelector(PRICE_SELECTORS)) return;
+
+      if (!el.dataset.qcOrigText) {
+        const raw = el.textContent.trim();
+        const match = raw.match(/[\d,.]+/);
+        if (!match) return;
+        const num = parseFloat(match[0].replace(/,/g, ""));
+        if (isNaN(num)) return;
+        el.dataset.qcOrigText = raw;
+        el.dataset.qcOrigNum = String(num);
+      }
+
+      const origNum = parseFloat(el.dataset.qcOrigNum);
+      if (isNaN(origNum)) return;
+
+      if (activeCurrency === BASE_CURRENCY) {
+        el.textContent = el.dataset.qcOrigText;
+      } else {
+        el.textContent = formatMoney(origNum * rate, activeCurrency);
+      }
+    });
+
+    updateCartNotice();
+    isConverting = false;
+  }
+
+  // 5. 购物车结账货币提示
+  function updateCartNotice() {
+    document.querySelectorAll(".qc-cart-notice").forEach((n) => n.remove());
+    if (!CONFIG.showCartNotice || activeCurrency === BASE_CURRENCY) return;
+
+    const targets = document.querySelectorAll(".cart-drawer__footer, .cart__footer");
+    const msg = (CONFIG.cartNoticeText || "").replace("{currency}", BASE_CURRENCY);
+
+    targets.forEach((footer) => {
+      const div = document.createElement("div");
+      div.className = "qc-cart-notice";
+      div.textContent = msg;
+      footer.prepend(div);
+    });
+  }
+
+  // 6. 渲染悬浮切换器
+  function renderWidget() {
+    const wrap = document.getElementById("qc-switcher-wrap");
+    const btn = document.getElementById("qc-switcher-btn");
+    const menu = document.getElementById("qc-switcher-menu");
+    if (!wrap || !btn || !menu) return;
+
+    wrap.className = CONFIG.position === "bottom-left" ? "qc-pos-left" : "qc-pos-right";
+    btn.style.backgroundColor = CONFIG.bgColor;
+    btn.style.color = CONFIG.textColor;
+
+    function updateButton() {
+      const info = META[activeCurrency] || { flag: "", symbol: "" };
+      btn.textContent = (CONFIG.showFlags && info.flag ? info.flag + " " : "") + activeCurrency + " ▾";
+    }
+
+    menu.innerHTML = "";
+    CONFIG.currencies.forEach((code) => {
+      const info = META[code] || { flag: "", symbol: "" };
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "qc-option" + (code === activeCurrency ? " qc-active" : "");
+      item.textContent = (CONFIG.showFlags && info.flag ? info.flag + " " : "") + code + " (" + info.symbol + ")";
+      item.addEventListener("click", () => {
+        activeCurrency = code;
+        localStorage.setItem("qc_selected_currency", code);
+        menu.classList.remove("qc-open");
+        updateButton();
+        menu.querySelectorAll(".qc-option").forEach((o) => o.classList.remove("qc-active"));
+        item.classList.add("qc-active");
+        convertAllPrices();
+      });
+      menu.appendChild(item);
+    });
+
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      menu.classList.toggle("qc-open");
+    });
+
+    document.addEventListener("click", () => menu.classList.remove("qc-open"));
+
+    updateButton();
+    wrap.style.display = "block";
+  }
+
+  // 7. 监听 DOM 变化（切换变体、打开购物车抽屉时自动重算）
+  let observerTimer = null;
+  const observer = new MutationObserver(() => {
+    if (isConverting) return;
+    clearTimeout(observerTimer);
+    observerTimer = setTimeout(convertAllPrices, 120);
+  });
+
+  async function init() {
+    rates = await loadRates();
+    await autoDetectCurrency();
+    renderWidget();
+    convertAllPrices();
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Quick Currency Switcher",
+  "target": "body",
+  "settings": []
+}
+{% endschema %}
